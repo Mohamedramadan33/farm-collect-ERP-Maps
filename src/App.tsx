@@ -8,19 +8,43 @@ import {
   Download,
   ExternalLink,
   FileSpreadsheet,
+  Filter,
   Globe,
   LogIn,
   LogOut,
   MapPin,
   RefreshCw,
+  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import FarmsMap, { type MapFarmItem } from './components/FarmsMap';
+import DashboardAnalytics, { type CoordFilterValue } from './components/DashboardCharts';
 
 type NavSection = 'overview' | 'map' | 'markaz' | 'account';
 type TableDensity = 'compact' | 'all-fields';
+type RegionSortField = 'farmCount' | 'totalArea' | 'nearbyCount' | 'areaName';
+
+interface UpdateBannerState {
+  status: 'idle' | 'downloading' | 'ready' | 'error';
+  version?: string;
+  message?: string;
+  dismissed?: boolean;
+}
+
+interface ElectronUpdaterBridge {
+  onUpdateAvailable: (cb: (info?: { version?: string }) => void) => () => void;
+  onUpdateDownloaded: (cb: (info?: { version?: string }) => void) => () => void;
+  onUpdateError: (cb: (info?: { message?: string }) => void) => () => void;
+  restartApp: () => Promise<void>;
+}
+
+declare global {
+  interface Window {
+    electronUpdater?: ElectronUpdaterBridge;
+  }
+}
 
 interface ErpSessionState {
   checked: boolean;
@@ -353,6 +377,13 @@ export default function App() {
   const [excludeCancelled, setExcludeCancelled] = useState(false);
   const [showOnlyOutOfEgypt, setShowOnlyOutOfEgypt] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedGov, setSelectedGov] = useState<string>('ALL');
+  const [selectedMarkaz, setSelectedMarkaz] = useState<string>('ALL');
+  const [selectedVillage, setSelectedVillage] = useState<string>('ALL');
+  const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
+  const [coordFilter, setCoordFilter] = useState<CoordFilterValue>('all');
+  const [regionSearchQuery, setRegionSearchQuery] = useState('');
+  const [regionSortBy, setRegionSortBy] = useState<RegionSortField>('farmCount');
 
   // Markaz geocoding state
   const [geocoding, setGeocoding] = useState(false);
@@ -368,6 +399,44 @@ export default function App() {
     const onQuotaExceeded = () => setQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  // Electron auto-updater state
+  const [updateBanner, setUpdateBanner] = useState<UpdateBannerState>({ status: 'idle' });
+
+  useEffect(() => {
+    const bridge = window.electronUpdater;
+    if (!bridge) return;
+
+    const unsubAvailable = bridge.onUpdateAvailable((info) => {
+      setUpdateBanner({
+        status: 'downloading',
+        version: info?.version,
+        dismissed: false,
+      });
+    });
+
+    const unsubDownloaded = bridge.onUpdateDownloaded((info) => {
+      setUpdateBanner({
+        status: 'ready',
+        version: info?.version,
+        dismissed: false,
+      });
+    });
+
+    const unsubError = bridge.onUpdateError((info) => {
+      setUpdateBanner({
+        status: 'error',
+        message: info?.message,
+        dismissed: false,
+      });
+    });
+
+    return () => {
+      unsubAvailable();
+      unsubDownloaded();
+      unsubError();
+    };
   }, []);
 
   useEffect(() => {
@@ -706,12 +775,133 @@ export default function App() {
     [farms],
   );
 
+  // Cascading filter dropdown options
+  const govOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of farms) {
+      if (f.outOfEgypt || f.governorate === 'خارج مصر') continue;
+      if (!f.governorate || f.governorate === 'غير محدد') continue;
+      counts.set(f.governorate, (counts.get(f.governorate) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ar'));
+  }, [farms]);
+
+  const markazOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of farms) {
+      if (f.outOfEgypt || f.markaz === 'خارج مصر') continue;
+      if (selectedGov !== 'ALL' && f.governorate !== selectedGov) continue;
+      if (!f.markaz || f.markaz === 'غير محدد') continue;
+      counts.set(f.markaz, (counts.get(f.markaz) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ar'));
+  }, [farms, selectedGov]);
+
+  const villageOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of farms) {
+      if (f.outOfEgypt || f.governorate === 'خارج مصر' || f.markaz === 'خارج مصر') continue;
+      if (selectedGov !== 'ALL' && f.governorate !== selectedGov) continue;
+      if (selectedMarkaz !== 'ALL' && f.markaz !== selectedMarkaz) continue;
+      const areaName =
+        f.village && f.village !== 'غير محدد'
+          ? f.village
+          : f.markaz && f.markaz !== 'غير محدد'
+            ? f.markaz
+            : null;
+      if (!areaName) continue;
+      counts.set(areaName, (counts.get(areaName) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ar'));
+  }, [farms, selectedGov, selectedMarkaz]);
+
+  const statusOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const f of farms) {
+      const st = f.status && f.status.trim() ? f.status.trim() : 'غير محدد';
+      counts.set(st, (counts.get(st) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ar'));
+  }, [farms]);
+
+  const handleSelectGov = useCallback((gov: string) => {
+    setSelectedGov(gov);
+    setSelectedMarkaz('ALL');
+    setSelectedVillage('ALL');
+    setMapFocus(null);
+  }, []);
+
+  const handleSelectMarkaz = useCallback((markaz: string) => {
+    setSelectedMarkaz(markaz);
+    setSelectedVillage('ALL');
+    setMapFocus(null);
+  }, []);
+
+  const handleResetAllFilters = useCallback(() => {
+    setSelectedGov('ALL');
+    setSelectedMarkaz('ALL');
+    setSelectedVillage('ALL');
+    setSelectedStatus('ALL');
+    setCoordFilter('all');
+    setShowOnlyOutOfEgypt(false);
+    setSearchQuery('');
+    setRegionSearchQuery('');
+    setMapFocus(null);
+  }, []);
+
+  const hasActiveFilters = Boolean(
+    selectedGov !== 'ALL' ||
+      selectedMarkaz !== 'ALL' ||
+      selectedVillage !== 'ALL' ||
+      selectedStatus !== 'ALL' ||
+      coordFilter !== 'all' ||
+      showOnlyOutOfEgypt ||
+      searchQuery.trim() ||
+      regionSearchQuery.trim(),
+  );
+
   const filteredFarms = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return farms.filter((f) => {
       if (showOnlyOutOfEgypt && !f.outOfEgypt) {
         return false;
       }
+      if (coordFilter === 'mapped') {
+        if (f.outOfEgypt || f.lat === null || f.lon === null) return false;
+      } else if (coordFilter === 'no-coords') {
+        if (f.outOfEgypt || (f.lat !== null && f.lon !== null)) return false;
+      } else if (coordFilter === 'out-of-egypt') {
+        if (!f.outOfEgypt) return false;
+      }
+
+      if (selectedGov !== 'ALL' && (f.governorate || 'غير محدد') !== selectedGov) {
+        return false;
+      }
+      if (selectedMarkaz !== 'ALL' && (f.markaz || 'غير محدد') !== selectedMarkaz) {
+        return false;
+      }
+      if (selectedVillage !== 'ALL') {
+        const areaName =
+          f.village && f.village !== 'غير محدد'
+            ? f.village
+            : f.markaz && f.markaz !== 'غير محدد'
+              ? f.markaz
+              : 'غير محدد';
+        if (areaName !== selectedVillage) return false;
+      }
+      if (selectedStatus !== 'ALL') {
+        const st = f.status && f.status.trim() ? f.status.trim() : 'غير محدد';
+        if (st !== selectedStatus) return false;
+      }
+
       if (!q) return true;
       if (
         f.name.toLowerCase().includes(q) ||
@@ -732,7 +922,16 @@ export default function App() {
       }
       return false;
     });
-  }, [farms, searchQuery, showOnlyOutOfEgypt]);
+  }, [
+    coordFilter,
+    farms,
+    searchQuery,
+    selectedGov,
+    selectedMarkaz,
+    selectedStatus,
+    selectedVillage,
+    showOnlyOutOfEgypt,
+  ]);
 
   const mapFarms: MapFarmItem[] = useMemo(
     () =>
@@ -833,7 +1032,8 @@ export default function App() {
       }
     }
 
-    const coordPoints = filteredFarms.filter(
+    // Use all valid farms in Egypt for nearby radius count so filtering by gov/region preserves real surroundings
+    const coordPoints = farms.filter(
       (f): f is FarmRecord & { lat: number; lon: number } =>
         f.lat !== null &&
         f.lon !== null &&
@@ -842,8 +1042,18 @@ export default function App() {
         f.markaz !== 'خارج مصر',
     );
 
+    const rq = regionSearchQuery.trim().toLowerCase();
     const rows: ArabicRegionRow[] = [];
     for (const [key, g] of groups.entries()) {
+      if (
+        rq &&
+        !g.areaName.toLowerCase().includes(rq) &&
+        !g.markaz.toLowerCase().includes(rq) &&
+        !g.governorate.toLowerCase().includes(rq)
+      ) {
+        continue;
+      }
+
       const centerLat =
         g.lats.length > 0 ? g.lats.reduce((a, b) => a + b, 0) / g.lats.length : null;
       const centerLon =
@@ -871,71 +1081,19 @@ export default function App() {
       });
     }
 
-    return rows.sort((a, b) => b.farmCount - a.farmCount || b.nearbyCount - a.nearbyCount);
-  }, [filteredFarms, nearbyRadiusKm]);
-
-  const metrics = useMemo(() => {
-    const withValidCoords = filteredFarms.filter(
-      (f) => f.lat !== null && f.lon !== null && !f.outOfEgypt,
-    ).length;
-    const withoutCoords = filteredFarms.filter(
-      (f) => (f.lat === null || f.lon === null) && !f.outOfEgypt,
-    ).length;
-    const excludedOutOfEgypt = filteredFarms.filter((f) => Boolean(f.outOfEgypt)).length;
-    const mapped = filteredFarms.filter(
-      (f) =>
-        !f.outOfEgypt &&
-        f.markaz &&
-        f.markaz !== 'غير محدد' &&
-        f.markaz !== 'خارج مصر',
-    ).length;
-    const distinctRegions = new Set(
-      filteredFarms
-        .filter(
-          (f) =>
-            !f.outOfEgypt &&
-            f.markaz &&
-            f.markaz !== 'غير محدد' &&
-            f.markaz !== 'خارج مصر',
-        )
-        .map((f) => `${f.governorate}_${f.markaz}`),
-    ).size;
-
-    const withAreaCount = filteredFarms.filter((f) => f.area !== null).length;
-    const totalArea = filteredFarms.reduce((sum, f) => sum + (f.area ?? 0), 0);
-
-    const rangeLabel =
-      fromDate && toDate
-        ? `من ${fromDate} إلى ${toDate}`
-        : fromDate
-          ? `من ${fromDate}`
-          : toDate
-            ? `حتى ${toDate}`
-            : 'كل الفترات · جميع السجلات';
-
-    return [
-      {
-        label: 'إجمالي المزارع',
-        value: String(filteredFarms.length),
-        detail: `${rangeLabel} · ${allErpColumns.length} حقل`,
-      },
-      {
-        label: 'إجمالي المساحة',
-        value: totalArea.toLocaleString('en-US', { maximumFractionDigits: 2 }),
-        detail: `${withAreaCount} مزرعة بمساحة مسجلة${schemaInfo.areaField ? ` (${schemaInfo.areaField})` : ''}`,
-      },
-      {
-        label: 'مزارع على خريطة مصر',
-        value: String(withValidCoords),
-        detail: `${withoutCoords} بدون إحداثيات${excludedOutOfEgypt > 0 ? ` · ${excludedOutOfEgypt} خارج مصر` : ''}`,
-      },
-      {
-        label: 'المراكز والمحافظات',
-        value: String(distinctRegions),
-        detail: `${mapped} مزرعة تم ربطها بمركز${withValidCoords > mapped ? ` (${withValidCoords - mapped} قيد التحديد)` : ''}`,
-      },
-    ];
-  }, [allErpColumns.length, filteredFarms, fromDate, schemaInfo.areaField, toDate]);
+    return rows.sort((a, b) => {
+      if (regionSortBy === 'totalArea') {
+        return b.totalArea - a.totalArea || b.farmCount - a.farmCount;
+      }
+      if (regionSortBy === 'nearbyCount') {
+        return b.nearbyCount - a.nearbyCount || b.farmCount - a.farmCount;
+      }
+      if (regionSortBy === 'areaName') {
+        return a.areaName.localeCompare(b.areaName, 'ar');
+      }
+      return b.farmCount - a.farmCount || b.nearbyCount - a.nearbyCount;
+    });
+  }, [farms, filteredFarms, nearbyRadiusKm, regionSearchQuery, regionSortBy]);
 
   const googleEarthOverviewUrl = useMemo(() => {
     if (mapFocus) {
@@ -1055,83 +1213,174 @@ export default function App() {
 
   const renderArabicRegionsTable = () => (
     <section className="bg-white border border-slate-200 rounded-lg overflow-hidden text-right">
-      <div className="px-6 py-4 border-b border-slate-200 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">
-            جدول المناطق والمراكز وعدد المزارع
-          </h2>
-          <p className="text-xs text-slate-500">
-            اضغط على أي صف للانتقال مباشرة إلى المنطقة على الخريطة ({arabicRegionRows.length} منطقة)
-          </p>
+      <div className="px-5 py-4 border-b border-slate-200 space-y-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              جدول المناطق والمراكز وعدد المزارع
+            </h2>
+            <p className="text-xs text-slate-500">
+              اضغط على أي صف للتركيز على الخريطة أو «فلترة» لتصفية الجدول ({arabicRegionRows.length} منطقة)
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="nearby-radius" className="text-xs font-medium text-slate-600 whitespace-nowrap">
+              نطاق المحيطة:
+            </label>
+            <select
+              id="nearby-radius"
+              value={nearbyRadiusKm}
+              onChange={(e) => setNearbyRadiusKm(Number(e.target.value))}
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-mono"
+            >
+              <option value={5}>5 كم</option>
+              <option value={10}>10 كم</option>
+              <option value={25}>25 كم</option>
+              <option value={50}>50 كم</option>
+            </select>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <label htmlFor="nearby-radius" className="text-xs font-medium text-slate-600 whitespace-nowrap">
-            نطاق المزارع المحيطة:
-          </label>
+        {/* In-table Region Search & Sort Bar */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search
+              className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={regionSearchQuery}
+              onChange={(e) => setRegionSearchQuery(e.target.value)}
+              placeholder="ابحث عن منطقة أو قرية أو مركز أو محافظة..."
+              aria-label="فلترة جدول المناطق والمراكز"
+              className="w-full pr-8 pl-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+            />
+          </div>
+
           <select
-            id="nearby-radius"
-            value={nearbyRadiusKm}
-            onChange={(e) => setNearbyRadiusKm(Number(e.target.value))}
-            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-mono"
+            aria-label="ترتيب جدول المناطق"
+            value={regionSortBy}
+            onChange={(e) => setRegionSortBy(e.target.value as RegionSortField)}
+            className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
           >
-            <option value={5}>5 كم</option>
-            <option value={10}>10 كم</option>
-            <option value={25}>25 كم</option>
-            <option value={50}>50 كم</option>
+            <option value="farmCount">ترتيب: الأكثر مزارع</option>
+            <option value="totalArea">ترتيب: الأكبر مساحة</option>
+            <option value="nearbyCount">ترتيب: الأكثر حولها</option>
+            <option value="areaName">ترتيب: أبجدي</option>
           </select>
+
+          {regionSearchQuery && (
+            <button
+              type="button"
+              onClick={() => setRegionSearchQuery('')}
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+            >
+              مسح
+            </button>
+          )}
         </div>
       </div>
 
       {arabicRegionRows.length === 0 ? (
-        <div className="px-6 py-12 text-center text-sm text-slate-600">
-          لا توجد مزارع محملة حالياً لعرض جدول المناطق والمراكز.
+        <div className="px-6 py-12 text-center space-y-3 text-sm text-slate-600">
+          <p>لا توجد مناطق مطابقة للبحث أو الفلتر الحالي.</p>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={handleResetAllFilters}
+              className="px-3.5 py-1.5 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg"
+            >
+              إلغاء جميع الفلاتر
+            </button>
+          )}
         </div>
       ) : (
         <div className="overflow-x-auto max-h-[520px]">
           <table className="w-full text-right border-collapse">
             <thead className="sticky top-0 z-10">
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                <th className="px-4 py-3">المنطقة / القرية</th>
-                <th className="px-4 py-3">المركز</th>
-                <th className="px-4 py-3">المحافظة</th>
-                <th className="px-4 py-3 text-left">المزارع</th>
-                <th className="px-4 py-3 text-left">المساحة</th>
-                <th className="px-4 py-3 text-left">حولها ({nearbyRadiusKm} كم)</th>
+                <th className="px-3.5 py-3">المنطقة / القرية</th>
+                <th className="px-3.5 py-3">المركز</th>
+                <th className="px-3.5 py-3">المحافظة</th>
+                <th className="px-3 py-3 text-left">المزارع</th>
+                <th className="px-3 py-3 text-left">المساحة</th>
+                <th className="px-3 py-3 text-left">حولها ({nearbyRadiusKm} كم)</th>
+                <th className="px-3 py-3 text-center">فلترة</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200 text-sm">
-              {arabicRegionRows.map((row) => (
-                <tr
-                  key={row.key}
-                  onClick={() => {
-                    if (row.centerLat !== null && row.centerLon !== null) {
-                      setMapFocus({ lat: row.centerLat, lng: row.centerLon, zoom: 11 });
-                      if (activeSection === 'markaz') {
-                        setActiveSection('map');
+            <tbody className="divide-y divide-slate-200 text-xs sm:text-sm">
+              {arabicRegionRows.map((row) => {
+                const isRegionFiltered =
+                  selectedGov === row.governorate &&
+                  selectedMarkaz === row.markaz &&
+                  selectedVillage === row.areaName;
+
+                return (
+                  <tr
+                    key={row.key}
+                    onClick={() => {
+                      if (row.centerLat !== null && row.centerLon !== null) {
+                        setMapFocus({ lat: row.centerLat, lng: row.centerLon, zoom: 11 });
+                        if (activeSection === 'markaz') {
+                          setActiveSection('map');
+                        }
                       }
-                    }
-                  }}
-                  className={`transition-colors ${
-                    row.centerLat !== null ? 'hover:bg-emerald-50/60 cursor-pointer' : ''
-                  }`}
-                >
-                  <td className="px-4 py-3 font-medium text-slate-900">{row.areaName}</td>
-                  <td className="px-4 py-3 text-slate-700">{row.markaz}</td>
-                  <td className="px-4 py-3 text-slate-700">{row.governorate}</td>
-                  <td className="px-4 py-3 text-left font-mono tabular-nums font-semibold text-slate-900">
-                    {row.farmCount}
-                  </td>
-                  <td className="px-4 py-3 text-left font-mono tabular-nums text-slate-700">
-                    {row.totalArea > 0
-                      ? row.totalArea.toLocaleString('en-US', { maximumFractionDigits: 2 })
-                      : '—'}
-                  </td>
-                  <td className="px-4 py-3 text-left font-mono tabular-nums font-semibold text-emerald-700">
-                    {row.centerLat !== null ? row.nearbyCount : '—'}
-                  </td>
-                </tr>
-              ))}
+                    }}
+                    className={`transition-colors ${
+                      isRegionFiltered
+                        ? 'bg-emerald-50/80'
+                        : row.centerLat !== null
+                          ? 'hover:bg-emerald-50/50 cursor-pointer'
+                          : ''
+                    }`}
+                  >
+                    <td className="px-3.5 py-2.5 font-medium text-slate-900">{row.areaName}</td>
+                    <td className="px-3.5 py-2.5 text-slate-700">{row.markaz}</td>
+                    <td className="px-3.5 py-2.5 text-slate-700">{row.governorate}</td>
+                    <td className="px-3 py-2.5 text-left font-mono tabular-nums font-semibold text-slate-900">
+                      {row.farmCount}
+                    </td>
+                    <td className="px-3 py-2.5 text-left font-mono tabular-nums text-slate-700">
+                      {row.totalArea > 0
+                        ? row.totalArea.toLocaleString('en-US', { maximumFractionDigits: 1 })
+                        : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 text-left font-mono tabular-nums font-semibold text-emerald-700">
+                      {row.centerLat !== null ? row.nearbyCount : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 text-center">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isRegionFiltered) {
+                            setSelectedGov('ALL');
+                            setSelectedMarkaz('ALL');
+                            setSelectedVillage('ALL');
+                            setMapFocus(null);
+                          } else {
+                            setSelectedGov(row.governorate);
+                            setSelectedMarkaz(row.markaz);
+                            setSelectedVillage(row.areaName);
+                            if (row.centerLat !== null && row.centerLon !== null) {
+                              setMapFocus({ lat: row.centerLat, lng: row.centerLon, zoom: 11 });
+                            }
+                          }
+                        }}
+                        className={`px-2 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                          isRegionFiltered
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {isRegionFiltered ? 'مُصفّاة ✓' : 'تصفية'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -1441,18 +1690,178 @@ export default function App() {
               </div>
             )}
 
-            {/* Metrics Grid */}
-            <section aria-label="ملخص المزارع" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {metrics.map((metric) => (
-                <div key={metric.label} className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-                  <p className="text-sm font-medium text-slate-600">{metric.label}</p>
-                  <p className="text-3xl font-semibold tracking-tight text-slate-900 font-mono tabular-nums">
-                    {metric.value}
-                  </p>
-                  <p className="text-xs text-slate-500">{metric.detail}</p>
+            {/* Unified Cascading Region & Farm Filter Bar */}
+            {farms.length > 0 && (
+              <section
+                aria-label="فلاتر المناطق والمزارع"
+                className="bg-white border border-slate-200 rounded-lg p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Filter className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      فلترة الجداول والخريطة حسب المنطقة والحالة
+                    </h2>
+                    <span className="text-xs font-mono tabular-nums text-slate-500">
+                      · المعروض: {filteredFarms.length} / {farms.length} مزرعة
+                    </span>
+                  </div>
+
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={handleResetAllFilters}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>إلغاء الفلترة</span>
+                    </button>
+                  )}
                 </div>
-              ))}
-            </section>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+                  {/* Governorate */}
+                  <div className="space-y-1">
+                    <label htmlFor="filter-gov" className="block text-xs font-medium text-slate-600">
+                      المحافظة
+                    </label>
+                    <select
+                      id="filter-gov"
+                      value={selectedGov}
+                      onChange={(e) => handleSelectGov(e.target.value)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                    >
+                      <option value="ALL">كل المحافظات ({govOptions.length})</option>
+                      {govOptions.map((g) => (
+                        <option key={g.name} value={g.name}>
+                          {g.name} ({g.count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Markaz */}
+                  <div className="space-y-1">
+                    <label htmlFor="filter-markaz" className="block text-xs font-medium text-slate-600">
+                      المركز
+                    </label>
+                    <select
+                      id="filter-markaz"
+                      value={selectedMarkaz}
+                      onChange={(e) => handleSelectMarkaz(e.target.value)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                    >
+                      <option value="ALL">كل المراكز ({markazOptions.length})</option>
+                      {markazOptions.map((m) => (
+                        <option key={m.name} value={m.name}>
+                          {m.name} ({m.count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Village / Region */}
+                  <div className="space-y-1">
+                    <label htmlFor="filter-village" className="block text-xs font-medium text-slate-600">
+                      المنطقة / القرية
+                    </label>
+                    <select
+                      id="filter-village"
+                      value={selectedVillage}
+                      onChange={(e) => {
+                        setSelectedVillage(e.target.value);
+                        setMapFocus(null);
+                      }}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                    >
+                      <option value="ALL">كل المناطق ({villageOptions.length})</option>
+                      {villageOptions.map((v) => (
+                        <option key={v.name} value={v.name}>
+                          {v.name} ({v.count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Farm Status */}
+                  <div className="space-y-1">
+                    <label htmlFor="filter-status" className="block text-xs font-medium text-slate-600">
+                      حالة المزرعة
+                    </label>
+                    <select
+                      id="filter-status"
+                      value={selectedStatus}
+                      onChange={(e) => setSelectedStatus(e.target.value)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                    >
+                      <option value="ALL">كل الحالات ({statusOptions.length})</option>
+                      {statusOptions.map((st) => (
+                        <option key={st.name} value={st.name}>
+                          {st.name} ({st.count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Coordinates Status */}
+                  <div className="space-y-1">
+                    <label htmlFor="filter-coords" className="block text-xs font-medium text-slate-600">
+                      حالة الإحداثيات
+                    </label>
+                    <select
+                      id="filter-coords"
+                      value={coordFilter}
+                      onChange={(e) => setCoordFilter(e.target.value as CoordFilterValue)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                    >
+                      <option value="all">جميع المزارع</option>
+                      <option value="mapped">لها إحداثيات بمصر</option>
+                      <option value="no-coords">بدون إحداثيات</option>
+                      <option value="out-of-egypt">خارج حدود مصر</option>
+                    </select>
+                  </div>
+
+                  {/* Quick Global Search */}
+                  <div className="space-y-1">
+                    <label htmlFor="filter-search" className="block text-xs font-medium text-slate-600">
+                      بحث سريع
+                    </label>
+                    <div className="relative">
+                      <Search
+                        className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="filter-search"
+                        type="search"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="ID أو اسم أو منطقة..."
+                        className="w-full pr-8 pl-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Dashboard Analytics: 4 KPI Cards + 2 Interactive Pie/Donut Charts */}
+            {activeSection === 'overview' && (
+              <DashboardAnalytics
+                allFarms={farms}
+                filteredFarms={filteredFarms}
+                selectedGov={selectedGov}
+                selectedMarkaz={selectedMarkaz}
+                selectedStatus={selectedStatus}
+                coordFilter={coordFilter}
+                onSelectGov={handleSelectGov}
+                onSelectMarkaz={handleSelectMarkaz}
+                onSelectStatus={setSelectedStatus}
+                onSelectCoordFilter={setCoordFilter}
+                onResetAllFilters={handleResetAllFilters}
+                hasActiveFilters={hasActiveFilters}
+              />
+            )}
 
             {activeSection === 'markaz' ? (
               renderArabicRegionsTable()
@@ -1611,13 +2020,13 @@ export default function App() {
                     ) : filteredFarms.length === 0 ? (
                       <div className="px-6 py-12 text-center space-y-3">
                         <p className="text-sm text-slate-600">لا توجد مزارع مطابقة للبحث أو الفلتر الحالي.</p>
-                        {searchQuery && (
+                        {hasActiveFilters && (
                           <button
                             type="button"
-                            onClick={() => setSearchQuery('')}
+                            onClick={handleResetAllFilters}
                             className="px-4 py-2 text-sm font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg"
                           >
-                            مسح البحث
+                            إلغاء جميع الفلاتر
                           </button>
                         )}
                       </div>
@@ -1953,6 +2362,64 @@ export default function App() {
               </div>
             )}
           </div>
+        </div>
+      )}
+      {/* Electron Auto-Update Toast Banner */}
+      {updateBanner.status !== 'idle' && !updateBanner.dismissed && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-5 z-50 max-w-sm bg-white border border-slate-200 rounded-xl shadow-lg p-4 text-right space-y-2.5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="mt-0.5 shrink-0">
+                {updateBanner.status === 'downloading' ? (
+                  <RefreshCw className="w-4 h-4 text-emerald-700 animate-spin" aria-hidden="true" />
+                ) : updateBanner.status === 'ready' ? (
+                  <Download className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+                ) : (
+                  <X className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                )}
+              </div>
+              <div className="space-y-1 text-xs">
+                <p className="font-semibold text-slate-900">
+                  {updateBanner.status === 'downloading'
+                    ? `جاري تنزيل تحديث جديد${updateBanner.version ? ` (v${updateBanner.version})` : ''}...`
+                    : updateBanner.status === 'ready'
+                      ? `التحديث الجديد${updateBanner.version ? ` (v${updateBanner.version})` : ''} جاهز للتثبيت`
+                      : 'تعذر التحقق من التحديثات التلقائية'}
+                </p>
+                <p className="text-slate-600">
+                  {updateBanner.status === 'downloading'
+                    ? 'يتم تنزيل التحديث في الخلفية ولن يؤثر على عملك.'
+                    : updateBanner.status === 'ready'
+                      ? 'اضغط إعادة التشغيل لتثبيت النسخة الجديدة تلقائياً.'
+                      : updateBanner.message || 'يرجى المحاولة لاحقاً.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUpdateBanner((prev) => ({ ...prev, dismissed: true }))}
+              aria-label="إغلاق إشعار التحديث"
+              className="p-1 text-slate-400 hover:text-slate-700 rounded"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {updateBanner.status === 'ready' && (
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void window.electronUpdater?.restartApp()}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors"
+              >
+                إعادة التشغيل والتحديث الآن
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

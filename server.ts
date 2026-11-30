@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
+
+// Prefer IPv4 over broken IPv6 routes when connecting to Cloudflare / ERPNext from Windows or containers
+dns.setDefaultResultOrder('ipv4first');
 
 const USER_DATA_DIR = process.env.USER_DATA_DIR || '';
 const RESOURCES_PATH = process.env.RESOURCES_PATH || process.cwd();
@@ -255,6 +261,7 @@ function writeGeocodeCache(cache: Record<string, MarkazEntry>): void {
 function buildErpHeaders(session: ErpSession | null): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'User-Agent': 'SekemFarmsMapper/1.0',
   };
   const apiKey = process.env.ERPNEXT_API_KEY;
   const apiSecret = process.env.ERPNEXT_API_SECRET;
@@ -264,6 +271,152 @@ function buildErpHeaders(session: ErpSession | null): Record<string, string> {
     headers.Authorization = `token ${apiKey}:${apiSecret}`;
   }
   return headers;
+}
+
+interface ErpResponseLike {
+  ok: boolean;
+  status: number;
+  headers: {
+    getSetCookie?: () => string[];
+  };
+  json: () => Promise<unknown>;
+  text: () => Promise<string>;
+}
+
+function httpsIpv4Fallback(
+  urlStr: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<ErpResponseLike> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': 'SekemFarmsMapper/1.0',
+      Accept: 'application/json',
+      ...(init.headers || {}),
+    };
+    if (init.body && !reqHeaders['Content-Length']) {
+      reqHeaders['Content-Length'] = String(Buffer.byteLength(init.body, 'utf-8'));
+    }
+
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: init.method || 'GET',
+        headers: reqHeaders,
+        family: 4,
+        agent: false,
+        timeout: 25000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf-8');
+          const status = res.statusCode ?? 0;
+          const setCookieHeader = res.headers['set-cookie'];
+          const setCookies = Array.isArray(setCookieHeader)
+            ? setCookieHeader
+            : setCookieHeader
+              ? [setCookieHeader]
+              : [];
+
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: {
+              getSetCookie: () => setCookies,
+            },
+            text: async () => rawBody,
+            json: async () => JSON.parse(rawBody),
+          });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('ETIMEDOUT: Request timed out after 25000ms'));
+    });
+    req.on('error', reject);
+
+    if (init.body) {
+      req.write(init.body);
+    }
+    req.end();
+  });
+}
+
+async function erpFetch(
+  urlStr: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<ErpResponseLike> {
+  const mergedHeaders: Record<string, string> = {
+    'User-Agent': 'SekemFarmsMapper/1.0',
+    Accept: 'application/json',
+    ...(init.headers || {}),
+  };
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await delay(350);
+    }
+    try {
+      const resp = await fetch(urlStr, {
+        method: init.method,
+        headers: mergedHeaders,
+        body: init.body,
+        signal: AbortSignal.timeout(25000),
+      });
+      return resp;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  // Fallback to native node:https with explicit IPv4 + fresh socket (bypasses undici pool/IPv6 issues)
+  try {
+    return await httpsIpv4Fallback(urlStr, { ...init, headers: mergedHeaders });
+  } catch (fallbackErr) {
+    throw fallbackErr || lastError;
+  }
+}
+
+function formatNetworkError(error: unknown): string {
+  if (!(error instanceof Error)) return 'Unable to reach ERPNext server.';
+
+  const errObj = error as Error & {
+    code?: string;
+    cause?: Error & { code?: string; errors?: (Error & { code?: string })[] };
+  };
+  const nestedCodes: string[] = [];
+  if (errObj.code) nestedCodes.push(errObj.code);
+  if (errObj.cause?.code) nestedCodes.push(errObj.cause.code);
+  if (Array.isArray(errObj.cause?.errors)) {
+    for (const sub of errObj.cause.errors) {
+      if (sub?.code) nestedCodes.push(sub.code);
+    }
+  }
+  const detailMsg = errObj.cause?.message || errObj.message || 'fetch failed';
+  const codeStr = nestedCodes.join(', ');
+
+  if (/ENOTFOUND|EAI_AGAIN/i.test(`${codeStr} ${detailMsg}`)) {
+    return `تعذر العثور على عنوان السيرفر (${codeStr || 'DNS'}): تحقق من اتصال الإنترنت أو الـ DNS.`;
+  }
+  if (/ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|TimeoutError/i.test(`${codeStr} ${detailMsg}`)) {
+    return `انتهت مهلة الاتصال بسيرفر ERPNext (${codeStr || 'TIMEOUT'}): تأكد من سرعة الإنترنت أو الـ VPN/الجدار الناري.`;
+  }
+  if (/CERT|SSL|TLS|UNABLE_TO_VERIFY/i.test(`${codeStr} ${detailMsg}`)) {
+    return `خطأ في شهادة الأمان SSL (${codeStr || detailMsg}).`;
+  }
+  if (/ECONNRESET|UND_ERR_SOCKET|ECONNREFUSED/i.test(`${codeStr} ${detailMsg}`)) {
+    return `تم إغلاق أو رفض الاتصال من سيرفر ERPNext (${codeStr || detailMsg}).`;
+  }
+  return codeStr ? `${detailMsg} (${codeStr})` : detailMsg;
 }
 
 function delay(ms: number): Promise<void> {
@@ -785,7 +938,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const response = await fetch(`${ERPNEXT_URL}/api/method/frappe.auth.get_logged_user`, {
+      const response = await erpFetch(`${ERPNEXT_URL}/api/method/frappe.auth.get_logged_user`, {
         headers: buildErpHeaders(found?.session ?? null),
       });
 
@@ -822,7 +975,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const loginResp = await fetch(`${ERPNEXT_URL}/api/method/login`, {
+      const loginResp = await erpFetch(`${ERPNEXT_URL}/api/method/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -862,11 +1015,18 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const userResp = await fetch(`${ERPNEXT_URL}/api/method/frappe.auth.get_logged_user`, {
-        headers: { Cookie: `sid=${sid}`, Accept: 'application/json' },
-      });
-      const userJson = (await userResp.json().catch(() => ({}))) as { message?: string };
-      const userId = userJson.message || usr.trim();
+      let userId = usr.trim();
+      try {
+        const userResp = await erpFetch(`${ERPNEXT_URL}/api/method/frappe.auth.get_logged_user`, {
+          headers: { Cookie: `sid=${sid}`, Accept: 'application/json' },
+        });
+        const userJson = (await userResp.json().catch(() => ({}))) as { message?: string };
+        if (userJson.message) {
+          userId = userJson.message;
+        }
+      } catch {
+        // Non-fatal: login already succeeded and issued sid
+      }
       const fullName = loginData.full_name || userId;
 
       const token = crypto.randomUUID();
@@ -886,8 +1046,9 @@ async function startServer(): Promise<void> {
         sessionToken: token,
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Unable to reach ERPNext server.';
-      res.status(502).json({ error: `Connection to ${ERPNEXT_URL} failed: ${msg}` });
+      const msg = formatNetworkError(error);
+      console.error('[ERPNext Login Error]', error);
+      res.status(502).json({ error: `تعذر الاتصال بـ ${ERPNEXT_URL}: ${msg}` });
     }
   });
 
@@ -895,7 +1056,7 @@ async function startServer(): Promise<void> {
     const found = getSessionFromRequest(req);
     if (found) {
       try {
-        await fetch(`${ERPNEXT_URL}/api/method/logout`, {
+        await erpFetch(`${ERPNEXT_URL}/api/method/logout`, {
           method: 'POST',
           headers: { Cookie: `sid=${found.session.sid}` },
         });
@@ -945,7 +1106,7 @@ async function startServer(): Promise<void> {
       const fieldLabels: Record<string, string> = {};
       const metaAreaFields: string[] = [];
 
-      const docMetaPromise = fetch(
+      const docMetaPromise = erpFetch(
         `${ERPNEXT_URL}/api/method/frappe.desk.form.load.getdoctype?doctype=Farm`,
         { headers },
       )
@@ -977,7 +1138,7 @@ async function startServer(): Promise<void> {
           params.set('filters', JSON.stringify(activeFilters));
         }
 
-        let resourceResp = await fetch(`${ERPNEXT_URL}/api/resource/Farm?${params.toString()}`, { headers });
+        let resourceResp = await erpFetch(`${ERPNEXT_URL}/api/resource/Farm?${params.toString()}`, { headers });
 
         // Fallback if filtered fields differ on this ERPNext Farm DocType
         if ((resourceResp.status === 417 || resourceResp.status === 400) && activeFilters.length > 0) {
@@ -988,7 +1149,7 @@ async function startServer(): Promise<void> {
             limit_start: String(limitStart),
             order_by: 'creation desc',
           });
-          resourceResp = await fetch(`${ERPNEXT_URL}/api/resource/Farm?${fallbackParams.toString()}`, { headers });
+          resourceResp = await erpFetch(`${ERPNEXT_URL}/api/resource/Farm?${fallbackParams.toString()}`, { headers });
         }
 
         if (resourceResp.status === 401 || resourceResp.status === 403) {
@@ -1221,8 +1382,9 @@ async function startServer(): Promise<void> {
         },
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to fetch farms from ERPNext.';
-      res.status(502).json({ error: msg });
+      const msg = formatNetworkError(error);
+      console.error('[ERPNext Farms Error]', error);
+      res.status(502).json({ error: `تعذر سحب المزارع من ${ERPNEXT_URL}: ${msg}` });
     }
   });
 
@@ -1242,7 +1404,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const resp = await fetch(`${ERPNEXT_URL}/api/resource/Farm/${encodeURIComponent(farmId)}`, {
+      const resp = await erpFetch(`${ERPNEXT_URL}/api/resource/Farm/${encodeURIComponent(farmId)}`, {
         headers: buildErpHeaders(found?.session ?? null),
       });
 
@@ -1260,8 +1422,8 @@ async function startServer(): Promise<void> {
       const payload = (await resp.json()) as { data?: Record<string, unknown> };
       res.json({ farm: payload.data || {} });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to fetch farm details.';
-      res.status(502).json({ error: msg });
+      const msg = formatNetworkError(error);
+      res.status(502).json({ error: `تعذر تحميل تفاصيل المزرعة: ${msg}` });
     }
   });
 

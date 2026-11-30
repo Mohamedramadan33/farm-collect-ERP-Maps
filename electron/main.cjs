@@ -1,4 +1,5 @@
-const { app, BrowserWindow, Menu, dialog, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
+const { autoUpdater } = require('electron-updater');
 const { spawn, execFile } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -13,6 +14,10 @@ let mainWindow = null;
 let backendProcess = null;
 let backendExitCode = null;
 let isQuitting = false;
+let lastUpdateEvent = null;
+
+autoUpdater.autoDownload = true;
+autoUpdater.autoInstallOnAppQuit = true;
 
 app.setAppUserModelId('com.sekem.farmsmapper');
 
@@ -245,6 +250,43 @@ function isExternalNavigation(targetUrl, appOrigin) {
   }
 }
 
+function sendUpdateEvent(channel, payload) {
+  lastUpdateEvent = { channel, payload };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function setupAutoUpdater() {
+  autoUpdater.on('update-available', (info) => {
+    sendUpdateEvent('update-available', {
+      version: info?.version || '',
+      releaseDate: info?.releaseDate || '',
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    sendUpdateEvent('update-downloaded', {
+      version: info?.version || '',
+      releaseDate: info?.releaseDate || '',
+    });
+  });
+
+  autoUpdater.on('error', (err) => {
+    sendUpdateEvent('update-error', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+  });
+
+  ipcMain.handle('restart-app', () => {
+    isQuitting = true;
+    stopBackendProcess();
+    autoUpdater.quitAndInstall();
+  });
+}
+
+setupAutoUpdater();
+
 async function createMainWindow(appUrl) {
   const appOrigin = new URL(appUrl).origin;
 
@@ -260,6 +302,7 @@ async function createMainWindow(appUrl) {
     autoHideMenuBar: true,
     backgroundColor: '#f8fafc',
     webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -277,6 +320,12 @@ async function createMainWindow(appUrl) {
     if (isExternalNavigation(url, appOrigin)) {
       event.preventDefault();
       void shell.openExternal(url);
+    }
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (lastUpdateEvent && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(lastUpdateEvent.channel, lastUpdateEvent.payload);
     }
   });
 
@@ -306,6 +355,10 @@ app.whenReady().then(async () => {
     }
 
     await createMainWindow(targetUrl);
+
+    if (app.isPackaged) {
+      void autoUpdater.checkForUpdatesAndNotify().catch(() => {});
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     dialog.showErrorBox('Startup Error - Sekem Farms Mapper', `Failed to start application:\n\n${message}`);

@@ -4,8 +4,10 @@ dist/
 dist-server/
 release/
 coverage/
+.gmp_cache/
 .DS_Store
 *.log
 .env*
 !.env.example
+
 
