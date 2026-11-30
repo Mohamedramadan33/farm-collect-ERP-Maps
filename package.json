@@ -15,7 +15,8 @@
     "clean": "rm -rf dist dist-server release server.js",
     "lint": "tsc --noEmit",
     "electron:dev": "concurrently -k -n VITE,API,ELECTRON -c cyan,green,yellow \"cross-env BACKEND_PORT=3001 vite --port 5173\" \"cross-env PORT=3001 BIND_HOST=127.0.0.1 ELECTRON_API_ONLY=true tsx server.ts\" \"wait-on http-get://127.0.0.1:3001/api/health http-get://127.0.0.1:5173 && cross-env ELECTRON_DEV=true BACKEND_PORT=3001 VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
-    "electron:build": "npm run build && npm run build:server && electron-builder --win"
+    "electron:build": "npm run build && npm run build:server && electron-builder --win --publish never",
+    "electron:publish": "npm run build && npm run build:server && electron-builder --win --publish always"
   },
   "build": {
     "appId": "com.sekem.farmsmapper",
@@ -60,12 +61,21 @@
     "win": {
       "target": [
         {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
           "target": "nsis",
           "arch": [
             "x64"
           ]
         }
       ]
+    },
+    "portable": {
+      "artifactName": "Sekem-Farms-Mapper.exe"
     },
     "nsis": {
       "oneClick": false,
