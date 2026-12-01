@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   Filter,
   Globe,
@@ -16,6 +18,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   X,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -40,9 +43,71 @@ interface ElectronUpdaterBridge {
   restartApp: () => Promise<void>;
 }
 
+interface ElectronCredentialsBridge {
+  save: (usr: string, pwd: string) => Promise<boolean>;
+  load: () => Promise<{ usr: string; pwd: string } | null>;
+  clear: () => Promise<boolean>;
+}
+
 declare global {
   interface Window {
     electronUpdater?: ElectronUpdaterBridge;
+    electronCredentials?: ElectronCredentialsBridge;
+  }
+}
+
+const SAVED_CREDS_STORAGE_KEY = 'sekem_erp_saved_creds_v1';
+
+async function loadSavedCredentials(): Promise<{ usr: string; pwd: string } | null> {
+  if (window.electronCredentials) {
+    try {
+      const creds = await window.electronCredentials.load();
+      if (creds && creds.usr && creds.pwd) return creds;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const raw = window.localStorage.getItem(SAVED_CREDS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { usr?: string; pwd?: string };
+    if (typeof parsed.usr === 'string' && typeof parsed.pwd === 'string' && parsed.usr && parsed.pwd) {
+      return { usr: parsed.usr, pwd: parsed.pwd };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+async function saveSavedCredentials(usr: string, pwd: string): Promise<void> {
+  if (window.electronCredentials) {
+    try {
+      await window.electronCredentials.save(usr, pwd);
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    window.localStorage.setItem(SAVED_CREDS_STORAGE_KEY, JSON.stringify({ usr, pwd }));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+async function clearSavedCredentials(): Promise<void> {
+  if (window.electronCredentials) {
+    try {
+      await window.electronCredentials.clear();
+    } catch {
+      // Ignore Electron bridge errors
+    }
+  }
+  try {
+    window.localStorage.removeItem(SAVED_CREDS_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -360,8 +425,13 @@ export default function App() {
   // Login form state
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberCredentials, setRememberCredentials] = useState(true);
+  const [hasSavedCredentials, setHasSavedCredentials] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
+  const [autoLoginInProgress, setAutoLoginInProgress] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const skipAutoLoginRef = useRef(false);
 
   // Farms & filter state (empty dates = pull ALL farms across all time)
   const [farms, setFarms] = useState<FarmRecord[]>([]);
@@ -642,26 +712,89 @@ export default function App() {
     let active = true;
     const checkSession = async () => {
       try {
-        const resp = await fetch('/api/erp/session', {
-          credentials: 'include',
-        });
-        const data = (await resp.json()) as {
+        const [sessionResp, savedCreds] = await Promise.all([
+          fetch('/api/erp/session', { credentials: 'include' }),
+          loadSavedCredentials(),
+        ]);
+
+        if (!active) return;
+
+        if (savedCreds) {
+          setUsername(savedCreds.usr);
+          setPassword(savedCreds.pwd);
+          setHasSavedCredentials(true);
+          setRememberCredentials(true);
+        }
+
+        const data = (await sessionResp.json()) as {
           connected: boolean;
           erpUrl: string;
           userId?: string;
           fullName?: string;
         };
+
         if (!active) return;
+
+        if (data.connected) {
+          setSession({
+            checked: true,
+            connected: true,
+            erpUrl: data.erpUrl || 'https://erp-sys.sekem.com',
+            userId: data.userId,
+            fullName: data.fullName,
+          });
+          await fetchFarms(null);
+          return;
+        }
+
+        // Auto-login silently if saved credentials exist
+        if (savedCreds && !skipAutoLoginRef.current) {
+          setAutoLoginInProgress(true);
+          try {
+            const loginResp = await fetch('/api/erp/login', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ usr: savedCreds.usr, pwd: savedCreds.pwd }),
+            });
+            const loginData = (await loginResp.json().catch(() => ({}))) as {
+              connected?: boolean;
+              erpUrl?: string;
+              userId?: string;
+              fullName?: string;
+              sessionToken?: string;
+              error?: string;
+            };
+            if (!active) return;
+            if (loginResp.ok && loginData.connected) {
+              const token = loginData.sessionToken || null;
+              setSessionToken(token);
+              setSession({
+                checked: true,
+                connected: true,
+                erpUrl: loginData.erpUrl || data.erpUrl || 'https://erp-sys.sekem.com',
+                userId: loginData.userId,
+                fullName: loginData.fullName,
+              });
+              setAutoLoginInProgress(false);
+              await fetchFarms(token);
+              return;
+            }
+            if (loginData.error) {
+              setAuthError(`تعذر الدخول التلقائي بالبيانات المحفوظة: ${loginData.error}`);
+            }
+          } catch {
+            // Fall back to pre-filled login form
+          } finally {
+            if (active) setAutoLoginInProgress(false);
+          }
+        }
+
         setSession({
           checked: true,
-          connected: Boolean(data.connected),
+          connected: false,
           erpUrl: data.erpUrl || 'https://erp-sys.sekem.com',
-          userId: data.userId,
-          fullName: data.fullName,
         });
-        if (data.connected) {
-          await fetchFarms(null);
-        }
       } catch {
         if (!active) return;
         setSession((prev) => ({ ...prev, checked: true, connected: false }));
@@ -679,11 +812,12 @@ export default function App() {
     setAuthError(null);
     setAuthLoading(true);
     try {
+      const trimmedUsr = username.trim();
       const resp = await fetch('/api/erp/login', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ usr: username, pwd: password }),
+        body: JSON.stringify({ usr: trimmedUsr, pwd: password }),
       });
       const data = (await resp.json().catch(() => ({}))) as {
         connected?: boolean;
@@ -698,9 +832,18 @@ export default function App() {
         throw new Error(data.error || 'فشل تسجيل الدخول إلى ERPNext.');
       }
 
+      if (rememberCredentials) {
+        await saveSavedCredentials(trimmedUsr, password);
+        setHasSavedCredentials(true);
+      } else {
+        await clearSavedCredentials();
+        setHasSavedCredentials(false);
+        setPassword('');
+      }
+
+      skipAutoLoginRef.current = false;
       const token = data.sessionToken || null;
       setSessionToken(token);
-      setPassword('');
       setSession({
         checked: true,
         connected: true,
@@ -718,6 +861,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    skipAutoLoginRef.current = true;
     await fetch('/api/erp/logout', {
       method: 'POST',
       credentials: 'include',
@@ -734,6 +878,14 @@ export default function App() {
       userId: undefined,
       fullName: undefined,
     }));
+  };
+
+  const handleClearSavedCreds = async () => {
+    await clearSavedCredentials();
+    setHasSavedCredentials(false);
+    setUsername('');
+    setPassword('');
+    setAuthError(null);
   };
 
   const handleOpenFarmDetails = useCallback(
@@ -1483,9 +1635,14 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-6 py-8 space-y-8">
-        {!session.checked ? (
-          <section className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-600">
-            جاري التحقق من حالة الاتصال بنظام ERPNext...
+        {!session.checked || autoLoginInProgress ? (
+          <section className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-600 flex items-center gap-3">
+            <RefreshCw className="w-4 h-4 animate-spin text-emerald-700 shrink-0" aria-hidden="true" />
+            <span>
+              {autoLoginInProgress
+                ? 'جاري تسجيل الدخول التلقائي بالبيانات المحفوظة...'
+                : 'جاري التحقق من حالة الاتصال بنظام ERPNext...'}
+            </span>
           </section>
         ) : !session.connected || activeSection === 'account' ? (
           <section className="max-w-xl mx-auto bg-white border border-slate-200 rounded-lg p-6 sm:p-8 space-y-6">
@@ -1508,9 +1665,14 @@ export default function App() {
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-1 text-sm">
                   <p className="font-medium text-slate-900">{session.fullName || session.userId}</p>
                   <p className="text-slate-600 font-mono text-xs">{session.userId}</p>
+                  {hasSavedCredentials && (
+                    <p className="text-xs text-emerald-700 pt-1">
+                      بيانات الدخول محفوظة للدخول التلقائي عند فتح البرنامج.
+                    </p>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
                     onClick={() => setActiveSection('overview')}
@@ -1526,6 +1688,16 @@ export default function App() {
                     <LogOut className="w-4 h-4" aria-hidden="true" />
                     <span>تسجيل الخروج</span>
                   </button>
+                  {hasSavedCredentials && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearSavedCreds()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 transition-colors duration-150"
+                    >
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      <span>مسح بيانات الدخول المحفوظة</span>
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1551,17 +1723,54 @@ export default function App() {
                   <label htmlFor="erp-pwd" className="block text-sm font-medium text-slate-700">
                     كلمة المرور
                   </label>
-                  <input
-                    id="erp-pwd"
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    dir="ltr"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
-                  />
+                  <div className="relative">
+                    <input
+                      id="erp-pwd"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      dir="ltr"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded"
+                    >
+                      {showPassword ? (
+                        <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberCredentials}
+                      onChange={(e) => setRememberCredentials(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                    />
+                    <span>حفظ البريد الإلكتروني وكلمة المرور (دخول تلقائي)</span>
+                  </label>
+
+                  {hasSavedCredentials && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearSavedCreds()}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-800"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>مسح المحفوظ</span>
+                    </button>
+                  )}
                 </div>
 
                 {authError && (

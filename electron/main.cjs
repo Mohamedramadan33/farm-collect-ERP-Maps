@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage, shell } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { spawn, execFile } = require('node:child_process');
 const fs = require('node:fs');
@@ -285,7 +285,78 @@ function setupAutoUpdater() {
   });
 }
 
+function getCredentialsFilePath() {
+  return path.join(app.getPath('userData'), 'erp-credentials.dat');
+}
+
+function setupCredentialHandlers() {
+  ipcMain.handle('credentials:save', (_event, payload) => {
+    try {
+      if (!payload || typeof payload.usr !== 'string' || typeof payload.pwd !== 'string') {
+        return false;
+      }
+      const userDataDir = app.getPath('userData');
+      if (!fs.existsSync(userDataDir)) {
+        fs.mkdirSync(userDataDir, { recursive: true });
+      }
+      const rawJson = JSON.stringify({ usr: payload.usr, pwd: payload.pwd });
+      const canEncrypt = safeStorage.isEncryptionAvailable();
+      const encoded = canEncrypt
+        ? safeStorage.encryptString(rawJson).toString('base64')
+        : Buffer.from(rawJson, 'utf-8').toString('base64');
+
+      fs.writeFileSync(
+        getCredentialsFilePath(),
+        JSON.stringify({ encrypted: canEncrypt, data: encoded }),
+        'utf-8',
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('credentials:load', () => {
+    try {
+      const filePath = getCredentialsFilePath();
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.data !== 'string') return null;
+
+      let jsonText;
+      if (parsed.encrypted) {
+        if (!safeStorage.isEncryptionAvailable()) return null;
+        jsonText = safeStorage.decryptString(Buffer.from(parsed.data, 'base64'));
+      } else {
+        jsonText = Buffer.from(parsed.data, 'base64').toString('utf-8');
+      }
+
+      const creds = JSON.parse(jsonText);
+      if (creds && typeof creds.usr === 'string' && typeof creds.pwd === 'string') {
+        return { usr: creds.usr, pwd: creds.pwd };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('credentials:clear', () => {
+    try {
+      const filePath = getCredentialsFilePath();
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 setupAutoUpdater();
+setupCredentialHandlers();
 
 async function createMainWindow(appUrl) {
   const appOrigin = new URL(appUrl).origin;

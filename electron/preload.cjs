@@ -13,3 +13,9 @@ contextBridge.exposeInMainWorld('electronUpdater', {
   onUpdateError: (callback) => subscribe('update-error', callback),
   restartApp: () => ipcRenderer.invoke('restart-app'),
 });
+
+contextBridge.exposeInMainWorld('electronCredentials', {
+  save: (usr, pwd) => ipcRenderer.invoke('credentials:save', { usr, pwd }),
+  load: () => ipcRenderer.invoke('credentials:load'),
+  clear: () => ipcRenderer.invoke('credentials:clear'),
+});
